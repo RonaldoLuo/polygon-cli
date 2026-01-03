@@ -178,7 +178,7 @@ require (
 	github.com/cometbft/cometbft v0.38.19
 	github.com/docker/docker v28.5.2+incompatible
 	github.com/fatih/color v1.18.0
-	github.com/gateway-fm/vectorized-poseidon-gold v1.0.0
+	github.com/gateway-fm/vectorized-poseidon-gold v0.1.2
 	github.com/gdamore/tcell/v2 v2.13.5
 	github.com/go-errors/errors v1.5.1
 	github.com/google/tink/go v1.7.0
@@ -229,3 +229,5 @@ require (
 	go.opentelemetry.io/otel/metric v1.38.0 // indirect
 	go.opentelemetry.io/otel/trace v1.38.0 // indirect
 )
+
+exclude github.com/gateway-fm/vectorized-poseidon-gold v1.0.0
