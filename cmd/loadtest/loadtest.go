@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	_ "embed"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,13 +14,12 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
-	"slices"
-	"sync/atomic"
-
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -28,7 +28,8 @@ import (
 
 	"github.com/0xPolygon/polygon-cli/bindings/tester"
 	"github.com/0xPolygon/polygon-cli/bindings/tokens"
-	uniswapv3loadtest "github.com/0xPolygon/polygon-cli/cmd/loadtest/uniswapv3"
+
+	// uniswapv3loadtest "github.com/0xPolygon/polygon-cli/cmd/loadtest/uniswapv3"
 
 	"github.com/0xPolygon/polygon-cli/rpctypes"
 	"github.com/0xPolygon/polygon-cli/util"
@@ -74,6 +75,51 @@ const (
 
 	oneEtherInWei = 1000000000000000000 // 1 ETH in wei
 )
+
+type CSVRecord struct {
+	SenderPrivKey   *ecdsa.PrivateKey
+	ReceiverAddress ethcommon.Address
+	Amount          *big.Int
+}
+
+var globalCSVRecords []CSVRecord // Global slice to hold data
+var csvIndexCounter atomic.Int64
+
+func loadCSVData(filePath string) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	lines, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		return err
+	}
+
+	for i, line := range lines {
+		if i == 0 {
+			continue
+		} // Skip header if it exists
+
+		privKey, err := ethcrypto.HexToECDSA(strings.TrimPrefix(line[0], "0x"))
+		if err != nil {
+			return err
+		}
+
+		receiver := ethcommon.HexToAddress(line[1])
+
+		amount := new(big.Int)
+		amount.SetString(line[2], 10)
+
+		globalCSVRecords = append(globalCSVRecords, CSVRecord{
+			SenderPrivKey:   privKey,
+			ReceiverAddress: receiver,
+			Amount:          amount,
+		})
+	}
+	return nil
+}
 
 func characterToLoadTestMode(mode string) (loadTestMode, error) {
 	switch mode {
@@ -324,127 +370,164 @@ func initializeLoadTestParams(ctx context.Context, c *ethclient.Client) error {
 }
 
 func initializeAccountPool(ctx context.Context, c *ethclient.Client, privateKey *ecdsa.PrivateKey) error {
+	// 1. Load the CSV Data first
+	// This fills our globalCSVRecords slice
+	csvPath := "usdc_testnet_workload.csv" // Make sure this file is in your folder
+	if err := loadCSVData(csvPath); err != nil {
+		log.Error().Err(err).Msg("Failed to load CSV records")
+		return err
+	}
+
+	// 2. Override the Load Test Params
+	// Set total requests to match the number of rows in your CSV
+	inputLoadTestParams.Requests = int64(len(globalCSVRecords))
+
+	log.Info().
+		Int("records_loaded", len(globalCSVRecords)).
+		Msg("CSV data loaded. Bypassing standard account pool initialization.")
+
+	// 3. Minimal AccountPool Setup
+	// We still initialize the object so other parts of the code don't crash,
+	// but we won't use its internal 'Next()' logic.
 	var err error
-	sendingAccountsCount := inputLoadTestParams.SendingAccountsCount
-	preFundSendingAccounts := inputLoadTestParams.PreFundSendingAccounts
-	accountFundingAmount := inputLoadTestParams.AccountFundingAmount
-	sendingAccountsFile := inputLoadTestParams.SendingAccountsFile
-	callOnly := inputLoadTestParams.EthCallOnly
 	rateLimit := inputLoadTestParams.RateLimit
+	accountFundingAmount := inputLoadTestParams.AccountFundingAmount
 
 	accountPool, err = NewAccountPool(ctx, c, privateKey, accountFundingAmount, rateLimit)
 	if err != nil {
-		log.Error().Err(err).Msg("Unable to create account pool")
-		return fmt.Errorf("unable to create account pool. %w", err)
+		return fmt.Errorf("unable to create dummy account pool: %w", err)
 	}
 
-	if len(sendingAccountsFile) > 0 {
-		log.Info().
-			Str("sendingAccountsFile", sendingAccountsFile).
-			Msg("Adding accounts from file to the account pool")
-
-		privateKeys, iErr := util.ReadPrivateKeysFromFile(sendingAccountsFile)
-		if iErr != nil {
-			log.Error().
-				Err(iErr).
-				Msg("Unable to read private keys from file")
-			return fmt.Errorf("unable to read private keys from file. %w", iErr)
-		}
-		if len(privateKeys) == 0 {
-			const errMsg = "no private keys found in sending accounts file"
-			log.Error().Str("sendingAccountsFile", sendingAccountsFile).Msg(errMsg)
-			return errors.New(errMsg)
-		}
-
-		if len(privateKeys) > 1 && inputLoadTestParams.StartNonce > 0 {
-			log.Fatal().
-				Str("sendingAccountsFile", sendingAccountsFile).
-				Msg("nonce can't be set while using multiple sending accounts")
-		}
-
-		if len(privateKeys) == 1 {
-			var nonce *uint64
-			if inputLoadTestParams.StartNonce > 0 {
-				nonce = &inputLoadTestParams.StartNonce
-			}
-			err = accountPool.Add(ctx, privateKeys[0], nonce)
-		} else {
-			err = accountPool.AddN(ctx, privateKeys...)
-		}
-
-		sendingAccountsCount = uint64(len(privateKeys))
-	} else if sendingAccountsCount > 0 {
-		log.Info().
-			Uint64("sendingAccountsCount", sendingAccountsCount).
-			Msg("Adding random accounts to the account pool")
-
-		if inputLoadTestParams.StartNonce > 0 {
-			log.Fatal().
-				Uint64("sendingAccountsCount", sendingAccountsCount).
-				Msg("nonce can't be set while using random multiple sending accounts")
-		}
-
-		err = accountPool.AddRandomN(ctx, sendingAccountsCount)
-	} else {
-		log.Info().
-			Uint64("sendingAccountsCount", sendingAccountsCount).
-			Msg("Adding single account from private key to the account pool")
-		var nonce *uint64
-		if inputLoadTestParams.StartNonce > 0 {
-			nonce = &inputLoadTestParams.StartNonce
-		}
-		err = accountPool.Add(ctx, privateKey, nonce)
-	}
-	if err != nil {
-		log.Error().Err(err).Msg("unable to set account pool")
-		return fmt.Errorf("unable to set account pool. %w", err)
-	}
-
-	// wait all accounts to be ready
-	for {
-		rdy, rdyCount, accQty := accountPool.AllAccountsReady()
-		if rdy {
-			log.Info().Msg("All accounts are ready")
-			break
-		}
-		log.Info().Int("ready", rdyCount).Int("total", accQty).Msg("waiting for all accounts to be ready")
-		time.Sleep(time.Second)
-	}
-
-	// check if there are sending accounts to pre fund
-	if sendingAccountsCount == 0 {
-		log.Info().Msg("No sending accounts to pre-fund. Skipping pre-funding of sending accounts.")
-		return nil
-	}
-
-	// checks if call only is enabled
-	if callOnly {
-		log.Info().Msg("call only mode is enabled. Skipping pre-funding of sending accounts.")
-		return nil
-	}
-
-	// If pre-funding is disabled, we don't need to fund accounts right now
-	if !preFundSendingAccounts {
-		log.Info().Msg("pre-funding of sending accounts is disabled.")
-		return nil
-	}
-
-	// If pre-funding is enabled, we need to fund accounts
-	if accountFundingAmount.Cmp(new(big.Int)) == 0 {
-		// When using multiple sending accounts and not using --eth-call-only and --account-funding-amount <= 0,
-		// we need to make sure the accounts get funded. Set default funding to 1 ETH (1000000000000000000 wei)
-		accountPool.fundingAmount = new(big.Int).SetUint64(oneEtherInWei)
-		log.Debug().
-			Msg("Multiple sending accounts detected with pre-funding enabled with zero funding amount - auto-setting funding amount to 1 ETH")
-	}
-
-	err = accountPool.FundAccounts(ctx)
-	if err != nil {
-		log.Error().Err(err).Msg("unable to fund sending accounts")
-	}
+	// 4. Skip Pre-funding and Waiting
+	// Since you are providing private keys that (presumably) already have money,
+	// we don't need the script to fund them or wait for them.
+	log.Info().Msg("Bypassing pre-funding and readiness checks for CSV mode.")
 
 	return nil
 }
+
+// func initializeAccountPool(ctx context.Context, c *ethclient.Client, privateKey *ecdsa.PrivateKey) error {
+// 	var err error
+// 	sendingAccountsCount := inputLoadTestParams.SendingAccountsCount
+// 	preFundSendingAccounts := inputLoadTestParams.PreFundSendingAccounts
+// 	accountFundingAmount := inputLoadTestParams.AccountFundingAmount
+// 	sendingAccountsFile := inputLoadTestParams.SendingAccountsFile
+// 	callOnly := inputLoadTestParams.EthCallOnly
+// 	rateLimit := inputLoadTestParams.RateLimit
+
+// 	accountPool, err = NewAccountPool(ctx, c, privateKey, accountFundingAmount, rateLimit)
+// 	if err != nil {
+// 		log.Error().Err(err).Msg("Unable to create account pool")
+// 		return fmt.Errorf("unable to create account pool. %w", err)
+// 	}
+
+// 	if len(sendingAccountsFile) > 0 {
+// 		log.Info().
+// 			Str("sendingAccountsFile", sendingAccountsFile).
+// 			Msg("Adding accounts from file to the account pool")
+
+// 		privateKeys, iErr := util.ReadPrivateKeysFromFile(sendingAccountsFile)
+// 		if iErr != nil {
+// 			log.Error().
+// 				Err(iErr).
+// 				Msg("Unable to read private keys from file")
+// 			return fmt.Errorf("unable to read private keys from file. %w", iErr)
+// 		}
+// 		if len(privateKeys) == 0 {
+// 			const errMsg = "no private keys found in sending accounts file"
+// 			log.Error().Str("sendingAccountsFile", sendingAccountsFile).Msg(errMsg)
+// 			return errors.New(errMsg)
+// 		}
+
+// 		if len(privateKeys) > 1 && inputLoadTestParams.StartNonce > 0 {
+// 			log.Fatal().
+// 				Str("sendingAccountsFile", sendingAccountsFile).
+// 				Msg("nonce can't be set while using multiple sending accounts")
+// 		}
+
+// 		if len(privateKeys) == 1 {
+// 			var nonce *uint64
+// 			if inputLoadTestParams.StartNonce > 0 {
+// 				nonce = &inputLoadTestParams.StartNonce
+// 			}
+// 			err = accountPool.Add(ctx, privateKeys[0], nonce)
+// 		} else {
+// 			err = accountPool.AddN(ctx, privateKeys...)
+// 		}
+
+// 		sendingAccountsCount = uint64(len(privateKeys))
+// 	} else if sendingAccountsCount > 0 {
+// 		log.Info().
+// 			Uint64("sendingAccountsCount", sendingAccountsCount).
+// 			Msg("Adding random accounts to the account pool")
+
+// 		if inputLoadTestParams.StartNonce > 0 {
+// 			log.Fatal().
+// 				Uint64("sendingAccountsCount", sendingAccountsCount).
+// 				Msg("nonce can't be set while using random multiple sending accounts")
+// 		}
+
+// 		err = accountPool.AddRandomN(ctx, sendingAccountsCount)
+// 	} else {
+// 		log.Info().
+// 			Uint64("sendingAccountsCount", sendingAccountsCount).
+// 			Msg("Adding single account from private key to the account pool")
+// 		var nonce *uint64
+// 		if inputLoadTestParams.StartNonce > 0 {
+// 			nonce = &inputLoadTestParams.StartNonce
+// 		}
+// 		err = accountPool.Add(ctx, privateKey, nonce)
+// 	}
+// 	if err != nil {
+// 		log.Error().Err(err).Msg("unable to set account pool")
+// 		return fmt.Errorf("unable to set account pool. %w", err)
+// 	}
+
+// 	// wait all accounts to be ready
+// 	for {
+// 		rdy, rdyCount, accQty := accountPool.AllAccountsReady()
+// 		if rdy {
+// 			log.Info().Msg("All accounts are ready")
+// 			break
+// 		}
+// 		log.Info().Int("ready", rdyCount).Int("total", accQty).Msg("waiting for all accounts to be ready")
+// 		time.Sleep(time.Second)
+// 	}
+
+// 	// check if there are sending accounts to pre fund
+// 	if sendingAccountsCount == 0 {
+// 		log.Info().Msg("No sending accounts to pre-fund. Skipping pre-funding of sending accounts.")
+// 		return nil
+// 	}
+
+// 	// checks if call only is enabled
+// 	if callOnly {
+// 		log.Info().Msg("call only mode is enabled. Skipping pre-funding of sending accounts.")
+// 		return nil
+// 	}
+
+// 	// If pre-funding is disabled, we don't need to fund accounts right now
+// 	if !preFundSendingAccounts {
+// 		log.Info().Msg("pre-funding of sending accounts is disabled.")
+// 		return nil
+// 	}
+
+// 	// If pre-funding is enabled, we need to fund accounts
+// 	if accountFundingAmount.Cmp(new(big.Int)) == 0 {
+// 		// When using multiple sending accounts and not using --eth-call-only and --account-funding-amount <= 0,
+// 		// we need to make sure the accounts get funded. Set default funding to 1 ETH (1000000000000000000 wei)
+// 		accountPool.fundingAmount = new(big.Int).SetUint64(oneEtherInWei)
+// 		log.Debug().
+// 			Msg("Multiple sending accounts detected with pre-funding enabled with zero funding amount - auto-setting funding amount to 1 ETH")
+// 	}
+
+// 	err = accountPool.FundAccounts(ctx)
+// 	if err != nil {
+// 		log.Error().Err(err).Msg("unable to fund sending accounts")
+// 	}
+
+// 	return nil
+// }
 
 func completeLoadTest(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) error {
 	if inputLoadTestParams.FireAndForget {
@@ -693,7 +776,7 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 	tops, err := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
 	tops = configureTransactOpts(ctx, c, tops)
 	// configureTransactOpts will set some parameters meant for load testing that could interfere with the deployment of our contracts
-	tops.GasLimit = 0
+	tops.GasLimit = 1000000 // set a high gas limit for contract deployments
 	tops.GasPrice = nil
 	tops.GasFeeCap = nil
 	tops.GasTipCap = nil
@@ -705,14 +788,14 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 	cops := new(bind.CallOpts)
 
 	// deploy and instantiate the load tester contract
-	var ltAddr ethcommon.Address
-	var ltContract *tester.LoadTester
+	// var ltAddr ethcommon.Address
+	// var ltContract *tester.LoadTester
 	if anyModeRequiresLoadTestContract(ltp.ParsedModes) {
-		ltAddr, ltContract, err = getLoadTestContract(ctx, c, tops, cops)
-		if err != nil {
-			return err
-		}
-		log.Debug().Stringer("ltAddr", ltAddr).Msg("Obtained load test contract address")
+		// ltAddr, ltContract, err = getLoadTestContract(ctx, c, tops, cops)
+		// if err != nil {
+		// 	return err
+		// }
+		// log.Debug().Stringer("ltAddr", ltAddr).Msg("Obtained load test contract address")
 	}
 
 	var erc20Addr ethcommon.Address
@@ -726,9 +809,9 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 	}
 
 	var erc721Addr ethcommon.Address
-	var erc721Contract *tokens.ERC721
+	// var erc721Contract *tokens.ERC721
 	if hasMode(loadTestModeERC721, ltp.ParsedModes) || hasMode(loadTestModeRandom, ltp.ParsedModes) || hasMode(loadTestModeRPC, ltp.ParsedModes) {
-		erc721Addr, erc721Contract, err = getERC721Contract(ctx, c, tops, cops)
+		// erc721Addr, erc721Contract, err = getERC721Contract(ctx, c, tops, cops)
 		if err != nil {
 			return err
 		}
@@ -784,28 +867,28 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 			Msg("Retrieved recent indexed activity")
 	}
 
-	var uniswapV3Config uniswapv3loadtest.UniswapV3Config
-	var poolConfig uniswapv3loadtest.PoolConfig
+	// var uniswapV3Config uniswapv3loadtest.UniswapV3Config
+	// var poolConfig uniswapv3loadtest.PoolConfig
 	if hasMode(loadTestModeUniswapV3, ltp.ParsedModes) {
-		uniswapAddresses := uniswapv3loadtest.UniswapV3Addresses{
-			FactoryV3:                          ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapFactoryV3),
-			Multicall:                          ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapMulticall),
-			ProxyAdmin:                         ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapProxyAdmin),
-			TickLens:                           ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapTickLens),
-			NFTDescriptorLib:                   ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapNFTLibDescriptor),
-			NonfungibleTokenPositionDescriptor: ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapNonfungibleTokenPositionDescriptor),
-			TransparentUpgradeableProxy:        ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapUpgradeableProxy),
-			NonfungiblePositionManager:         ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapNonfungiblePositionManager),
-			Migrator:                           ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapMigrator),
-			Staker:                             ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapStaker),
-			QuoterV2:                           ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapQuoterV2),
-			SwapRouter02:                       ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapSwapRouter),
-			WETH9:                              ethcommon.HexToAddress(uniswapv3LoadTestParams.WETH9),
-		}
-		uniswapV3Config, poolConfig, err = initUniswapV3Loadtest(ctx, c, tops, cops, uniswapAddresses, *ltp.FromETHAddress)
-		if err != nil {
-			return err
-		}
+		// uniswapAddresses := uniswapv3loadtest.UniswapV3Addresses{
+		// 	FactoryV3:                          ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapFactoryV3),
+		// 	Multicall:                          ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapMulticall),
+		// 	ProxyAdmin:                         ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapProxyAdmin),
+		// 	TickLens:                           ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapTickLens),
+		// 	NFTDescriptorLib:                   ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapNFTLibDescriptor),
+		// 	NonfungibleTokenPositionDescriptor: ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapNonfungibleTokenPositionDescriptor),
+		// 	TransparentUpgradeableProxy:        ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapUpgradeableProxy),
+		// 	NonfungiblePositionManager:         ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapNonfungiblePositionManager),
+		// 	Migrator:                           ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapMigrator),
+		// 	Staker:                             ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapStaker),
+		// 	QuoterV2:                           ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapQuoterV2),
+		// 	SwapRouter02:                       ethcommon.HexToAddress(uniswapv3LoadTestParams.UniswapSwapRouter),
+		// 	WETH9:                              ethcommon.HexToAddress(uniswapv3LoadTestParams.WETH9),
+		// }
+		// uniswapV3Config, poolConfig, err = initUniswapV3Loadtest(ctx, c, tops, cops, uniswapAddresses, *ltp.FromETHAddress)
+		// if err != nil {
+		// 	return err
+		// }
 	}
 
 	startBlockNumber, err = c.BlockNumber(ctx)
@@ -823,7 +906,7 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 		}
 	}
 
-	mustCheckMaxBaseFee, maxBaseFeeCtxCancel, waitBaseFeeToDrop := setupBaseFeeMonitoring(ctx, c, ltp)
+	_, maxBaseFeeCtxCancel, _ := setupBaseFeeMonitoring(ctx, c, ltp)
 
 	log.Debug().Msg("Starting main load test loop")
 	var wg sync.WaitGroup
@@ -849,95 +932,140 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 					}
 				}
 
-				localMode := mode
-				// if there are multiple modes, iterate through them, 'r' mode is supported here
-				if ltp.MultiMode {
-					localMode = ltp.ParsedModes[int(routineID+requestID)%(len(ltp.ParsedModes))]
+				// 2. Safely grab the next unique row from your CSV
+				idx := csvIndexCounter.Add(1) - 1
+				if idx >= int64(len(globalCSVRecords)) {
+					break // Stop the routine if we ran out of CSV rows
 				}
-				// if we're doing random, we'll just pick one based on the current index
-				if localMode == loadTestModeRandom {
-					localMode = getRandomMode()
-				}
+				record := globalCSVRecords[idx]
 
-				account, err := accountPool.Next(ctx)
+				// 3. Setup the Transactor (The Sender from CSV)
+				// We use the specific Private Key from the CSV line
+				sendingTops, err := bind.NewKeyedTransactorWithChainID(record.SenderPrivKey, chainID)
 				if err != nil {
-					log.Error().
-						Int64("routineID", routineID).
-						Int64("requestID", requestID).
-						Err(err).
-						Msg("Unable to get next account from account pool")
-					return
+					log.Error().Err(err).Msg("Signer creation failed")
+					continue
 				}
-				chainID := new(big.Int).SetUint64(ltp.ChainID)
-				sendingTops, err := bind.NewKeyedTransactorWithChainID(account.privateKey, chainID)
+				sendingTops.GasLimit = 100000
+				// 4. Fetch the Nonce for this specific sender from the chain
+				senderAddr := ethcrypto.PubkeyToAddress(record.SenderPrivKey.PublicKey)
+				nonce, err := c.PendingNonceAt(ctx, senderAddr)
 				if err != nil {
-					log.Error().
-						Int64("routineID", routineID).
-						Int64("requestID", requestID).
-						Err(err).
-						Msg("Unable create transaction signer")
-					return
+					log.Error().Err(err).Str("addr", senderAddr.Hex()).Msg("Nonce fetch failed")
+					continue
 				}
-				sendingTops.Nonce = new(big.Int).SetUint64(account.nonce)
+				sendingTops.Nonce = new(big.Int).SetUint64(nonce)
 
-				if mustCheckMaxBaseFee {
-					waiting := false
-					for waitBaseFeeToDrop.Load() {
-						if !waiting {
-							waiting = true
-							log.Debug().
-								Int64("routineID", routineID).
-								Int64("requestID", requestID).
-								Msg("go routine is waiting for base fee to drop")
-						}
-						time.Sleep(time.Second)
-					}
-				}
-
+				// 5. Apply Gas settings (multiplier, gas limit, etc.)
 				sendingTops = configureTransactOpts(ctx, c, sendingTops)
 
-				switch localMode {
-				case loadTestModeERC20:
-					startReq, endReq, ltTxHash, tErr = loadTestERC20(ctx, c, sendingTops, erc20Contract, ltAddr)
-				case loadTestModeERC721:
-					startReq, endReq, ltTxHash, tErr = loadTestERC721(ctx, c, sendingTops, erc721Contract, ltAddr)
-				case loadTestModeBlob:
-					startReq, endReq, ltTxHash, tErr = loadTestBlob(ctx, c, sendingTops)
-				case loadTestModeContractCall:
-					startReq, endReq, ltTxHash, tErr = loadTestContractCall(ctx, c, sendingTops)
-				case loadTestModeDeploy:
-					startReq, endReq, ltTxHash, tErr = loadTestDeploy(ctx, c, sendingTops)
-				case loadTestModeIncrement:
-					startReq, endReq, ltTxHash, tErr = loadTestIncrement(ctx, c, sendingTops, ltContract)
-				case loadTestModeRecall:
-					startReq, endReq, ltTxHash, tErr = loadTestRecall(ctx, c, sendingTops, recallTransactions[int(sendingTops.Nonce.Uint64())%len(recallTransactions)])
-				case loadTestModeRPC:
-					startReq, endReq, tErr = loadTestRPC(ctx, c, indexedActivity)
-				case loadTestModeStore:
-					startReq, endReq, ltTxHash, tErr = loadTestStore(ctx, c, sendingTops, ltContract)
-				case loadTestModeTransaction:
-					startReq, endReq, ltTxHash, tErr = loadTestTransaction(ctx, c, sendingTops)
-				case loadTestModeUniswapV3:
-					swapAmountIn := big.NewInt(int64(uniswapv3LoadTestParams.SwapAmountInput))
-					startReq, endReq, ltTxHash, tErr = runUniswapV3Loadtest(ctx, c, sendingTops, uniswapV3Config, poolConfig, swapAmountIn)
-				default:
-					log.Error().Str("mode", mode.String()).Msg("We've arrived at a load test mode that we don't recognize")
+				// 6. Execute the ERC20 Transfer
+				// This calls 'transfer(receiver, amount)' on the contract address provided via CLI
+				startReq = time.Now()
+				// erc20Contract is initialized earlier in the mainLoop
+				tx, tErr := erc20Contract.Transfer(sendingTops, record.ReceiverAddress, record.Amount)
+				endReq = time.Now()
+
+				if tErr == nil && tx != nil {
+					ltTxHash = tx.Hash()
 				}
+
+				// --- END OF CSV INJECTION ---
+
+				// 7. Recording results (Keep this for the summary)
 				if !inputLoadTestParams.FireAndForget {
 					recordSample(routineID, requestID, tErr, startReq, endReq, sendingTops.Nonce.Uint64())
 				}
-				if tErr == nil && inputLoadTestParams.WaitForReceipt {
-					receiptMaxRetries := inputLoadTestParams.ReceiptRetryMax
-					receiptRetryInitialDelayMs := inputLoadTestParams.ReceiptRetryInitialDelayMs
-					_, tErr = util.WaitReceiptWithRetries(ctx, c, ltTxHash, receiptMaxRetries, receiptRetryInitialDelayMs)
-				}
+
+				localMode := mode
+				// // if there are multiple modes, iterate through them, 'r' mode is supported here
+				// if ltp.MultiMode {
+				// 	localMode = ltp.ParsedModes[int(routineID+requestID)%(len(ltp.ParsedModes))]
+				// }
+				// // if we're doing random, we'll just pick one based on the current index
+				// if localMode == loadTestModeRandom {
+				// 	localMode = getRandomMode()
+				// }
+
+				// account, err := accountPool.Next(ctx)
+				// if err != nil {
+				// 	log.Error().
+				// 		Int64("routineID", routineID).
+				// 		Int64("requestID", requestID).
+				// 		Err(err).
+				// 		Msg("Unable to get next account from account pool")
+				// 	return
+				// }
+				// chainID := new(big.Int).SetUint64(ltp.ChainID)
+				// sendingTops, err := bind.NewKeyedTransactorWithChainID(account.privateKey, chainID)
+				// if err != nil {
+				// 	log.Error().
+				// 		Int64("routineID", routineID).
+				// 		Int64("requestID", requestID).
+				// 		Err(err).
+				// 		Msg("Unable create transaction signer")
+				// 	return
+				// }
+				// sendingTops.Nonce = new(big.Int).SetUint64(account.nonce)
+
+				// if mustCheckMaxBaseFee {
+				// 	waiting := false
+				// 	for waitBaseFeeToDrop.Load() {
+				// 		if !waiting {
+				// 			waiting = true
+				// 			log.Debug().
+				// 				Int64("routineID", routineID).
+				// 				Int64("requestID", requestID).
+				// 				Msg("go routine is waiting for base fee to drop")
+				// 		}
+				// 		time.Sleep(time.Second)
+				// 	}
+				// }
+
+				// sendingTops = configureTransactOpts(ctx, c, sendingTops)
+
+				// switch localMode {
+				// case loadTestModeERC20:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestERC20(ctx, c, sendingTops, erc20Contract, ltAddr)
+				// case loadTestModeERC721:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestERC721(ctx, c, sendingTops, erc721Contract, ltAddr)
+				// case loadTestModeBlob:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestBlob(ctx, c, sendingTops)
+				// case loadTestModeContractCall:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestContractCall(ctx, c, sendingTops)
+				// case loadTestModeDeploy:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestDeploy(ctx, c, sendingTops)
+				// case loadTestModeIncrement:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestIncrement(ctx, c, sendingTops, ltContract)
+				// case loadTestModeRecall:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestRecall(ctx, c, sendingTops, recallTransactions[int(sendingTops.Nonce.Uint64())%len(recallTransactions)])
+				// case loadTestModeRPC:
+				// 	startReq, endReq, tErr = loadTestRPC(ctx, c, indexedActivity)
+				// case loadTestModeStore:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestStore(ctx, c, sendingTops, ltContract)
+				// case loadTestModeTransaction:
+				// 	startReq, endReq, ltTxHash, tErr = loadTestTransaction(ctx, c, sendingTops)
+				// case loadTestModeUniswapV3:
+				// 	swapAmountIn := big.NewInt(int64(uniswapv3LoadTestParams.SwapAmountInput))
+				// 	startReq, endReq, ltTxHash, tErr = runUniswapV3Loadtest(ctx, c, sendingTops, uniswapV3Config, poolConfig, swapAmountIn)
+				// default:
+				// 	log.Error().Str("mode", mode.String()).Msg("We've arrived at a load test mode that we don't recognize")
+				// }
+				// if !inputLoadTestParams.FireAndForget {
+				// 	recordSample(routineID, requestID, tErr, startReq, endReq, sendingTops.Nonce.Uint64())
+				// }
+				// if tErr == nil && inputLoadTestParams.WaitForReceipt {
+				// 	receiptMaxRetries := inputLoadTestParams.ReceiptRetryMax
+				// 	receiptRetryInitialDelayMs := inputLoadTestParams.ReceiptRetryInitialDelayMs
+				// 	_, tErr = util.WaitReceiptWithRetries(ctx, c, ltTxHash, receiptMaxRetries, receiptRetryInitialDelayMs)
+				// }
 
 				if tErr != nil {
 					log.Error().
 						Int64("routineID", routineID).
 						Int64("requestID", requestID).
 						Err(tErr).
-						Str("mode", localMode.String()).
+						// Str("mode", localMode.String()).
 						Str("address", sendingTops.From.String()).
 						Uint64("nonce", sendingTops.Nonce.Uint64()).
 						Uint64("gas", sendingTops.GasLimit).
@@ -951,7 +1079,7 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 					// if we're not in call only mode, we want to retry
 					if !ltp.EthCallOnly {
 						// we start setting nonce to be reused
-						reuseNonce := true
+						// reuseNonce := true
 
 						// if it is an error that consumes the nonce, we can't retry it
 						if strings.Contains(tErr.Error(), "replacement transaction underpriced") ||
@@ -959,21 +1087,21 @@ func mainLoop(ctx context.Context, c *ethclient.Client, rpc *ethrpc.Client) erro
 							strings.Contains(tErr.Error(), "nonce too low") ||
 							strings.Contains(tErr.Error(), "already known") ||
 							strings.Contains(tErr.Error(), "could not replace existing") {
-							reuseNonce = false
+							// reuseNonce = false
 						}
 
-						// if we can reuse the nonce, we add it back to the account pool
-						// for the specific account
-						if reuseNonce {
-							err := accountPool.AddReusableNonce(ctx, sendingTops.From, sendingTops.Nonce.Uint64())
-							if err != nil {
-								log.Error().
-									Str("address", sendingTops.From.String()).
-									Uint64("nonce", sendingTops.Nonce.Uint64()).
-									Err(err).
-									Msg("Unable to add reusable nonce to account pool")
-							}
-						}
+						// // if we can reuse the nonce, we add it back to the account pool
+						// // for the specific account
+						// if reuseNonce {
+						// 	err := accountPool.AddReusableNonce(ctx, sendingTops.From, sendingTops.Nonce.Uint64())
+						// 	if err != nil {
+						// 		log.Error().
+						// 			Str("address", sendingTops.From.String()).
+						// 			Uint64("nonce", sendingTops.Nonce.Uint64()).
+						// 			Err(err).
+						// 			Msg("Unable to add reusable nonce to account pool")
+						// 	}
+						// }
 					}
 				}
 				log.Trace().
@@ -1119,15 +1247,15 @@ func getERC20Contract(ctx context.Context, c *ethclient.Client, tops *bind.Trans
 	}
 
 	err = util.BlockUntilSuccessful(ctx, c, func() error {
-		var balance *big.Int
-		balance, err = erc20Contract.BalanceOf(cops, *inputLoadTestParams.FromETHAddress)
-		if err != nil {
-			return err
-		}
-		if balance.Uint64() == 0 {
-			err = errors.New("ERC20 Balance is Zero")
-			return err
-		}
+		// var balance *big.Int
+		// balance, err = erc20Contract.BalanceOf(cops, *inputLoadTestParams.FromETHAddress)
+		// if err != nil {
+		// 	return err
+		// }
+		// if balance.Uint64() == 0 {
+		// 	err = errors.New("ERC20 Balance is Zero")
+		// 	return err
+		// }
 		return nil
 	})
 
